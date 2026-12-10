@@ -4,17 +4,20 @@ name: Build Custom Firmwares
 # firmware listed in .github/custom-builds.json on top of them.
 #
 # For every build whose upstream tag prefix (companion, repeater, room-server)
-# has a new release, the commits on that build's branch are cherry-picked on
-# top of the upstream tag, its pio envs are built (with any extra build flags),
-# and a GitHub Release named "<name>-<upstream tag>" is published here.
+# has a new release, the upstream tag is merged into that build's branch, its
+# pio envs are built (with any extra build flags), and a GitHub Release named
+# "<name>-<upstream tag>" is published here.
 #
-# Each branch must be based on upstream history and should only contain the
-# custom commits. Anything on it that is not already in upstream is applied.
+# Each branch must be based on upstream history older than the tags it builds.
+# When a new upstream release conflicts with the custom commits, merge the tag
+# into the branch locally, resolve the conflicts, push the branch and re-run:
+# the build then reuses that resolution. A build with an empty branch is stock
+# upstream firmware built with only its extra flags.
 #
 # custom-builds.json fields:
 #   name             release tag prefix, e.g. rak-custom-display
 #   title            release title prefix
-#   branch           branch holding the custom commits
+#   branch           branch holding the custom commits ("" = stock upstream)
 #   upstream_prefix  upstream tag type to follow: companion, repeater, room-server
 #   envs             space separated pio envs to build
 #   extra_flags      extra build flags added to every env (may be empty)
@@ -130,13 +133,13 @@ jobs:
         include: ${{ fromJson(needs.find-new-releases.outputs.matrix) }}
     steps:
 
-      - name: Clone Custom Branch
+      - name: Clone Repo
         uses: actions/checkout@v4
         with:
-          ref: ${{ matrix.branch }}
+          ref: ${{ matrix.branch || github.sha }}
           fetch-depth: 0
 
-      - name: Apply Custom Commits To Upstream Tag
+      - name: Merge Upstream Tag
         env:
           UPSTREAM_TAG: ${{ matrix.upstream_tag }}
           PATCH_BRANCH: ${{ matrix.branch }}
@@ -149,6 +152,21 @@ jobs:
             '+refs/heads/*:refs/remotes/upstream/*' \
             "+refs/tags/${UPSTREAM_TAG}:refs/upstream-tags/${UPSTREAM_TAG}"
 
+          UPSTREAM_SHA=$(git rev-parse "refs/upstream-tags/${UPSTREAM_TAG}^{commit}")
+
+          if [ -z "$PATCH_BRANCH" ]; then
+            echo "No custom branch, building stock ${UPSTREAM_TAG}"
+            git checkout --detach "$UPSTREAM_SHA"
+            {
+              # release tags must point at a commit in this repo
+              echo "PATCH_SHA=${GITHUB_SHA}"
+              echo "UPSTREAM_SHA=${UPSTREAM_SHA}"
+              echo "SOURCE_DESC=Stock upstream, no custom commits"
+              echo "APPLIED_COMMITS=- none"
+            } >> "$GITHUB_ENV"
+            exit 0
+          fi
+
           PATCH_SHA=$(git rev-parse HEAD)
 
           # custom commits = everything on the branch that upstream doesn't have
@@ -158,19 +176,21 @@ jobs:
             exit 1
           fi
 
-          echo "Applying onto ${UPSTREAM_TAG}:"
+          echo "Custom commits on ${PATCH_BRANCH}:"
           git log --no-walk=unsorted --oneline $COMMITS
 
-          git checkout --detach "refs/upstream-tags/${UPSTREAM_TAG}"
-          if ! git cherry-pick --keep-redundant-commits $COMMITS; then
+          # a no-op when the branch already has the tag merged in (e.g. after a manual conflict fix)
+          git checkout --detach "$PATCH_SHA"
+          if ! git merge --no-edit "refs/upstream-tags/${UPSTREAM_TAG}"; then
             git status
-            echo "::error::Custom commits from '${PATCH_BRANCH}' don't apply cleanly to ${UPSTREAM_TAG}. Update the branch and re-run."
+            echo "::error::'${PATCH_BRANCH}' conflicts with ${UPSTREAM_TAG}. Merge ${UPSTREAM_TAG} into the branch, resolve, push and re-run."
             exit 1
           fi
 
           {
             echo "PATCH_SHA=${PATCH_SHA}"
-            echo "UPSTREAM_SHA=$(git rev-parse "refs/upstream-tags/${UPSTREAM_TAG}^{commit}")"
+            echo "UPSTREAM_SHA=${UPSTREAM_SHA}"
+            echo "SOURCE_DESC=Custom branch: \`${PATCH_BRANCH}\` @ ${PATCH_SHA}"
             echo "APPLIED_COMMITS<<EOF"
             git log --no-walk=unsorted --format='- %h %s' $COMMITS
             echo "EOF"
@@ -220,14 +240,14 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ matrix.release_tag }}
-          # built commit only exists on the runner, so tag the custom branch commit it came from
+          # built commit only exists on the runner, so tag the custom branch (or upstream) commit it came from
           target_commitish: ${{ env.PATCH_SHA }}
           name: ${{ matrix.title }} ${{ matrix.version }}
           body: |
             ${{ matrix.title }} build of upstream [`${{ matrix.upstream_tag }}`](https://github.com/${{ env.UPSTREAM_REPO }}/releases/tag/${{ matrix.upstream_tag }}).
 
             - Upstream commit: ${{ env.UPSTREAM_REPO }}@${{ env.UPSTREAM_SHA }}
-            - Custom branch: `${{ matrix.branch }}` @ ${{ env.PATCH_SHA }}
+            - ${{ env.SOURCE_DESC }}
             - Envs: `${{ matrix.envs }}`
             - Extra build flags: `${{ matrix.extra_flags || 'none' }}`
 
