@@ -219,16 +219,19 @@ jobs:
           # build.sh appends its version flags to these
           PLATFORMIO_BUILD_FLAGS: ${{ matrix.extra_flags }}
         run: |
+          # build.sh empties out/ on every run, so collect each env's files
+          mkdir -p dist
           for ENV in $BUILD_ENVS; do
             /usr/bin/env bash build.sh build-firmware "$ENV"
+            cp out/* dist/
           done
-          ls -l out
+          ls -l dist
 
       - name: Upload Workflow Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.release_tag }}
-          path: out
+          path: dist
 
       - name: Remove Existing Release
         if: inputs.force
@@ -253,4 +256,4 @@ jobs:
 
             Custom commits applied:
             ${{ env.APPLIED_COMMITS }}
-          files: out/*
+          files: dist/*
